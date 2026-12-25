@@ -15,7 +15,7 @@ FOREX = ("EURUSD GBPUSD USDJPY USDCHF USDCAD AUDUSD NZDUSD EURGBP EURJPY EURCHF 
 
 
 # ---------- pattern ----------
-def find_setup(df, min_n=20, max_n=80, body_mult=2.5, body_ratio=0.6, tol=0.05):
+def find_setup(df, min_n=20, max_n=80, body_mult=2.5, body_ratio=0.9, tol=0.05):
     """df: closed candles (open, high, low, close), oldest first."""
     o, h, l, c = (df[x].to_numpy() for x in ("open", "high", "low", "close"))
     n = len(df)
@@ -24,7 +24,8 @@ def find_setup(df, min_n=20, max_n=80, body_mult=2.5, body_ratio=0.6, tol=0.05):
     for i in range(max(20, n - max_n - 2), n - min_n):
         body, rng = c[i] - o[i], h[i] - l[i]
         if not (body > 0 and rng > 0 and body >= body_mult * avg_body[i]
-                and body / rng >= body_ratio):
+                and body / rng >= body_ratio
+                and c[i] < 2 * o[i]):  # skip candles that gained 100% or more
             continue
         top, bottom = h[i] + tol * rng, l[i] - tol * rng
         after = c[i + 1:]
@@ -121,7 +122,7 @@ def main():
         min_n = st.slider("Min candles in box", 10, 50, 20)
         max_n = st.slider("Max candles in box", 25, 150, 80)
         mult = st.slider("Impulse body vs average", 1.5, 6.0, 2.5, 0.1)
-        ratio = st.slider("Impulse body / full range", 0.4, 0.9, 0.6, 0.05)
+        ratio = st.slider("Impulse body / full range", 0.4, 1.0, 0.9, 0.05)
         tol = st.slider("Close tolerance (% of box height)", 0, 15, 5) / 100
         go = st.button("Run scan", type="primary")
 
