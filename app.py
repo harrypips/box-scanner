@@ -117,8 +117,7 @@ def main():
         tf = st.selectbox("Timeframe", list(TF))
         if market == "Crypto":
             quote = st.selectbox("Quote currency", ["USDT", "USDC", "BTC"])
-            min_vol = st.number_input("Min 24h volume (in quote)", 0.0,
-                                      value=0.0 if quote == "BTC" else 1_000_000.0)
+            min_vol = 0.0  # no volume filter: scan every pair
         min_n = st.slider("Min candles in box", 10, 50, 20)
         max_n = st.slider("Max candles in box", 25, 150, 80)
         mult = st.slider("Impulse body vs average", 1.5, 6.0, 2.5, 0.1)
