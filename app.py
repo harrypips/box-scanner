@@ -1,7 +1,9 @@
-"""Rectangle consolidation scanner (crypto + forex), timeframes: 4h and 8h only.
+"""Real-time rectangle consolidation scanner (crypto + forex), 4h and 8h only.
 
-Lists all confirmed breakouts from the past 3 months (default 90 days)
-where price subsequently moved up at least 20% from the breakout close.
+Scans only current/ongoing setups on closed candles:
+  - Coiling:  `min_n`..`max_n` consecutive closes inside the impulse candle's box.
+  - Breakout: `min_n`..`max_n` consecutive closes inside the box, and the latest
+              closed candle just broke out above the box top.
 """
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -23,7 +25,7 @@ FOREX = (
 
 
 # ---------- pattern ----------
-def find_confirmed_setups(
+def find_live_setup(
     df,
     min_n=20,
     max_n=80,
@@ -32,28 +34,22 @@ def find_confirmed_setups(
     tol=0.05,
     min_gain=0.0,
     max_gain=10.0,
-    lookback_days=90,
-    min_post_breakout_pct=20.0,
 ):
     """
-    Find all rectangle breakouts in the last `lookback_days` where:
-      1. A big bullish impulse candle sets [box_low, box_high].
-      2. Between `min_n` and `max_n` subsequent candles close inside the box.
-      3. A breakout candle closes strictly above `top`.
-      4. After that breakout candle, price reached at least +`min_post_breakout_pct`%
-         above the breakout candle's close.
+    Detect an active (real-time) rectangle setup on closed candles:
+      - Coiling:  all candles after impulse candle `i` close inside [bottom, top]
+      - Breakout: all candles prior to the last closed candle close inside,
+                  and the latest closed candle closes strictly above `top`.
     """
-    if df is None or len(df) < 20 + min_n + 2:
-        return []
+    if df is None or len(df) < 20 + min_n + 1:
+        return None
 
     o, h, l, c = (df[x].to_numpy() for x in ("open", "high", "low", "close"))
     n = len(df)
     avg_body = (df.close - df.open).abs().rolling(20).mean().shift(1).to_numpy()
-    cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=lookback_days)
 
-    hits = []
-    # Scan every candidate impulse candle `i`
-    for i in range(20, n - min_n - 1):
+    # Search oldest first so the longest active consolidation box wins
+    for i in range(max(20, n - max_n - 2), n - min_n):
         body, rng = c[i] - o[i], h[i] - l[i]
         if pd.isna(avg_body[i]) or avg_body[i] <= 0:
             continue
@@ -71,51 +67,27 @@ def find_confirmed_setups(
             continue
 
         top, bottom = h[i] + tol * rng, l[i] - tol * rng
+        after = c[i + 1 :]
+        inside = (after >= bottom) & (after <= top)
 
-        # Walk forward from i + 1 to find the first close outside the box
-        b_idx = None
-        max_end = min(n, i + 1 + max_n + 1)
-        for j in range(i + 1, max_end):
-            if bottom <= c[j] <= top:
-                continue
-            count = j - (i + 1)
-            if c[j] > top and min_n <= count <= max_n:
-                b_idx = j
-            break  # either broke out or invalidated below bottom
-
-        if b_idx is None:
+        if inside.all() and min_n <= len(after) <= max_n:
+            status, count = "Coiling", len(after)
+        elif inside[:-1].all() and after[-1] > top and min_n <= len(after) - 1 <= max_n:
+            status, count = "Breakout", len(after) - 1
+        else:
             continue
 
-        breakout_time = df.index[b_idx]
-        if breakout_time < cutoff:
-            continue
-
-        # Check maximum price reached after the breakout candle
-        if b_idx + 1 >= n:
-            continue  # need at least 1 candle after breakout to confirm move
-        post_max_high = float(h[b_idx + 1 :].max())
-        breakout_close = float(c[b_idx])
-        post_gain_pct = (post_max_high - breakout_close) / breakout_close * 100
-
-        if post_gain_pct < min_post_breakout_pct:
-            continue
-
-        hits.append(
-            {
-                "breakout_date": breakout_time.strftime("%Y-%m-%d %H:%M UTC"),
-                "breakout_ts": breakout_time,
-                "candles_in_box": b_idx - (i + 1),
-                "box_high": round(float(h[i]), 6),
-                "box_low": round(float(l[i]), 6),
-                "breakout_close": round(breakout_close, 6),
-                "post_max_high": round(post_max_high, 6),
-                "post_breakout_gain_%": round(post_gain_pct, 2),
-                "last_close": round(float(c[-1]), 6),
-                "candle_gain_%": round(float(gain) * 100, 2),
-                "impulse_time": df.index[i].strftime("%Y-%m-%d %H:%M UTC"),
-            }
-        )
-    return hits
+        return {
+            "status": status,
+            "candles_in_box": count,
+            "box_high": round(float(h[i]), 6),
+            "box_low": round(float(l[i]), 6),
+            "last_close": round(float(c[-1]), 6),
+            "to_top_%": round((h[i] - c[-1]) / c[-1] * 100, 2),
+            "candle_gain_%": round(float(gain) * 100, 2),
+            "impulse_time": df.index[i].strftime("%Y-%m-%d %H:%M UTC"),
+        }
+    return None
 
 
 # ---------- data ----------
@@ -145,41 +117,21 @@ def crypto_pairs(quote, min_volume):
     ]
 
 
-def crypto_candles(symbol, tf, lookback_days=90, max_n=80):
-    """Fetch enough Binance klines to cover lookback_days + max box + warmup."""
-    bar_ms = int(TF[tf].total_seconds() * 1000)
-    needed_bars = int((lookback_days * 86400 * 1000) / bar_ms) + max_n + 40
-    all_rows = []
-    end_time = None
-
-    while len(all_rows) < needed_bars:
-        batch_limit = min(1000, needed_bars - len(all_rows))
-        params = {"symbol": symbol, "interval": tf, "limit": batch_limit}
-        if end_time is not None:
-            params["endTime"] = end_time
-        rows = get_json("klines", **params)
-        if not rows:
-            break
-        all_rows = rows + all_rows
-        if len(rows) < batch_limit:
-            break
-        end_time = rows[0][0] - 1
-
-    if not all_rows:
-        return pd.DataFrame(columns=["open", "high", "low", "close"])
-
-    df = pd.DataFrame([r[:5] for r in all_rows], columns=["time", "open", "high", "low", "close"])
-    df = df.drop_duplicates(subset="time").sort_values("time")
+def crypto_candles(symbol, tf):
+    # Only fetch enough recent candles for indicator warmup + max box length
+    rows = get_json("klines", symbol=symbol, interval=tf, limit=250)
+    df = pd.DataFrame([r[:5] for r in rows], columns=["time", "open", "high", "low", "close"])
     df.index = pd.to_datetime(df.pop("time"), unit="ms", utc=True)
     return df.astype(float)
 
 
-def forex_candles(pair, tf, lookback_days=90, max_n=80):
+def forex_candles(pair, tf):
     import yfinance as yf
 
-    days_needed = max(lookback_days + max_n + 40, 200)
-    period = f"{min(days_needed, 700)}d"
-    df = yf.Ticker(f"{pair}=X").history(period=period, interval="1h")
+    df = yf.Ticker(f"{pair}=X").history(
+        period={"4h": "90d", "8h": "160d"}[tf],
+        interval="1h",
+    )
     if df.empty:
         raise ValueError("No data from Yahoo")
     df = df[["Open", "High", "Low", "Close"]].rename(columns=str.lower)
@@ -187,7 +139,7 @@ def forex_candles(pair, tf, lookback_days=90, max_n=80):
         df.index = df.index.tz_localize("UTC")
     else:
         df.index = df.index.tz_convert("UTC")
-    # Yahoo has no native 4h/8h forex feed here, so resample from 1h in UTC
+    # Resample 1h bars into 4h / 8h in UTC
     df = (
         df.resample(tf)
         .agg({"open": "first", "high": "max", "low": "min", "close": "last"})
@@ -196,35 +148,33 @@ def forex_candles(pair, tf, lookback_days=90, max_n=80):
     return df
 
 
-def scan_timeframes(symbols, loader, market, settings, progress):
+def scan_realtime(symbols, loader, market, settings, progress):
     timeframes = list(TF.keys())
     total_tasks = len(symbols) * len(timeframes)
     done = 0
     hits, errors = [], []
-    lookback_days = settings["lookback_days"]
-    max_n = settings["max_n"]
 
     for tf in timeframes:
         if market == "Crypto":
             min_gain, max_gain = LIMITS[tf]
         else:
-            min_gain, max_gain = 0.0, 10.0  # forex rarely moves this much: no limits
+            min_gain, max_gain = 0.0, 10.0
         tf_settings = {**settings, "min_gain": min_gain, "max_gain": max_gain}
 
         def one(sym, _tf=tf, _settings=tf_settings):
             try:
-                df = loader(sym, _tf, lookback_days=lookback_days, max_n=max_n)
+                df = loader(sym, _tf)
                 df = df[df.index + TF[_tf] <= pd.Timestamp.now(tz="UTC")]  # closed only
-                found = find_confirmed_setups(df, **_settings)
-                return sym, found, None
+                hit = find_live_setup(df, **_settings)
+                return sym, hit, None
             except Exception as e:
-                return sym, [], str(e)
+                return sym, None, str(e)
 
         with ThreadPoolExecutor(max_workers=6) as pool:
-            for sym, found, err in pool.map(one, symbols):
+            for sym, hit, err in pool.map(one, symbols):
                 done += 1
                 progress.progress(done / total_tasks, f"[{tf}] {done}/{total_tasks} {sym}")
-                for hit in found:
+                if hit:
                     hits.append({"pair": sym, "timeframe": tf, **hit})
                 if err:
                     errors.append(f"[{tf}] {sym}: {err}")
@@ -233,15 +183,14 @@ def scan_timeframes(symbols, loader, market, settings, progress):
 
 # ---------- UI ----------
 def main():
-    st.set_page_config(page_title="Box Breakout Scanner (4h / 8h)", layout="wide")
-    st.title("Confirmed Box Breakout Scanner (4h & 8h)")
+    st.set_page_config(page_title="Real-Time Box Scanner (4h / 8h)", layout="wide")
+    st.title("Real-Time Box Consolidation Scanner (4h & 8h)")
+
     with st.sidebar:
         market = st.radio("Market", ["Crypto", "Forex"])
         if market == "Crypto":
             quote = st.selectbox("Quote currency", ["USDT", "USDC", "BTC"])
             min_vol = st.number_input("Min 24h volume (quote)", min_value=0.0, value=0.0, step=100000.0)
-        lookback_days = st.slider("Lookback window (days)", 7, 180, 90, help="90 days = last 3 months.")
-        min_post_pct = st.slider("Min gain after breakout (%)", 5.0, 100.0, 20.0, 1.0)
         min_n = st.slider("Min candles in box", 10, 50, 20)
         max_n = st.slider("Max candles in box", 25, 150, 80)
         mult = st.slider("Impulse body vs average", 1.5, 6.0, 2.5, 0.1)
@@ -254,10 +203,7 @@ def main():
             st.caption(f"Crypto big candle gain limits — {limits_text}")
         else:
             st.caption("Forex: no big candle gain limits")
-        st.caption(
-            f"Scans 4h and 8h only over the last {lookback_days} days "
-            f"for breakouts that gained >= {min_post_pct:.0f}%."
-        )
+        st.caption("Real-time scan of active Coiling & fresh Breakout boxes on 4h and 8h.")
         go = st.button("Run scan", type="primary")
 
     if go:
@@ -267,8 +213,6 @@ def main():
             body_mult=mult,
             body_ratio=ratio,
             tol=tol,
-            lookback_days=lookback_days,
-            min_post_breakout_pct=min_post_pct,
         )
         try:
             if market == "Crypto":
@@ -279,39 +223,34 @@ def main():
             st.error(f"Could not load the pair list: {e}")
             return
         if not symbols:
-            st.warning("No pairs match. Lower the minimum volume.")
+            st.warning("No pairs match your volume filter.")
             return
-        hits, errors = scan_timeframes(symbols, loader, market, settings, st.progress(0.0))
-        st.session_state.result = (market, len(symbols), lookback_days, min_post_pct, hits, errors)
+        hits, errors = scan_realtime(symbols, loader, market, settings, st.progress(0.0))
+        st.session_state.rt_result = (market, len(symbols), hits, errors)
 
-    if "result" not in st.session_state:
+    if "rt_result" not in st.session_state:
         st.info("Choose your settings, then press **Run scan**.")
         return
 
-    market, total, lb_days, min_pct, hits, errors = st.session_state.result
-    st.subheader(
-        f"{len(hits)} confirmed setups (>= {min_pct:.0f}% after breakout) in last {lb_days} days "
-        f"— {total} {market.lower()} pairs scanned (4h & 8h)"
-    )
+    market, total, hits, errors = st.session_state.rt_result
+    st.subheader(f"{len(hits)} active setups on 4h & 8h ({total} {market.lower()} pairs scanned)")
     if errors:
         with st.expander(f"{len(errors)} pair-timeframe scans failed to load"):
             st.write(errors[:50])
 
     if hits:
-        table = pd.DataFrame(hits).sort_values("breakout_ts", ascending=False)
+        table = pd.DataFrame(hits).sort_values(["status", "timeframe", "to_top_%"])
         prefix = "BINANCE:" if market == "Crypto" else "FX:"
         table["chart"] = "https://www.tradingview.com/chart/?symbol=" + prefix + table.pair
         cols = [
             "pair",
             "timeframe",
-            "breakout_date",
-            "post_breakout_gain_%",
+            "status",
             "candles_in_box",
             "box_high",
             "box_low",
-            "breakout_close",
-            "post_max_high",
             "last_close",
+            "to_top_%",
             "candle_gain_%",
             "impulse_time",
             "chart",
@@ -325,14 +264,11 @@ def main():
         st.download_button(
             "Download CSV",
             table.to_csv(index=False).encode("utf-8"),
-            f"confirmed_breakouts_{market.lower()}_{lb_days}d_4h_8h_min{int(min_pct)}pct.csv",
+            f"realtime_scan_{market.lower()}_4h_8h.csv",
             mime="text/csv",
         )
     else:
-        st.info(
-            f"No confirmed breakouts with >= {min_pct:.0f}% follow-through found "
-            f"in the last {lb_days} days on 4h or 8h."
-        )
+        st.info("No active Coiling or fresh Breakout setups found on 4h or 8h right now.")
 
 
 if __name__ == "__main__":
