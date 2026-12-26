@@ -1,8 +1,8 @@
 """Multi-timeframe (D1 -> H4) bullish consolidation scanner (crypto + forex).
 
 Exact 5-step logic per pair (closed candles only):
-  1. Scan for a bullish daily (D1) candle (close > open) with body > 70% of range
-     and total wick <= 30% of range.
+  1. Scan for a bullish daily (D1) candle (close > open).
+     (No 70% body / 30% wick restriction on the D1 candle.)
   2. There are at least `min_d1_inside` (default 3) subsequent D1 candles
      whose open AND close stay within the bullish D1 candle's [low, high] range
      (with optional tolerance).
@@ -35,9 +35,9 @@ FOREX = (
     "AUDCAD AUDCHF NZDJPY NZDCAD NZDCHF CADJPY CADCHF CHFJPY"
 ).split()
 
-# Fixed impulse candle parameters
+# Fixed impulse candle parameters (body > 70% / wick <= 30% applies to H4 only)
 IMPULSE_BODY_MULT = 2.5
-MIN_BODY_RATIO = 0.70  # Body must be > 70% of total candle range (total wick <= 30%)
+MIN_BODY_RATIO = 0.70  # H4 body must be > 70% of total candle range (total wick <= 30%)
 MAX_WICK_RATIO = 0.30
 CLOSE_TOLERANCE = 0.04
 
@@ -59,11 +59,11 @@ def find_d1_h4_setup(
 ):
     """
     Evaluate the 5-step D1 + H4 setup on closed candles:
-      1. Bullish D1 candle `i` (close > open, body > 70% of range, wick <= 30%).
+      1. Bullish D1 candle `i` (close > open).
       2. At least `min_d1_inside` subsequent D1 candles have BOTH open and close
          within [d1_low - tol*d1_rng, d1_high + tol*d1_rng].
       3. Within that D1 candle's UTC day, find a big bullish H4 impulse candle `k`
-         (body > 70% of range, wick <= 30%).
+         (body > 70% of range, total wick <= 30% of range).
       4. At least `min_h4_inside` subsequent H4 candles after `k` close within
          [h4_low - tol*h4_rng, h4_high + tol*h4_rng].
       5. Return the active match if found, else None.
@@ -84,15 +84,14 @@ def find_d1_h4_setup(
     start_d1 = max(0, d_n - max_d1_inside - 2)
     end_d1 = d_n - min_d1_inside
     for i in range(start_d1, end_d1):
-        # Step 1: Bullish daily candle with body > 70% and total wick <= 30%
+        # Step 1: Bullish daily candle (no 70% body / 30% wick filter on D1)
         d_body = d_c[i] - d_o[i]
         d_rng = d_h[i] - d_l[i]
         if not (d_body > 0 and d_rng > 0):
             continue
+
         d_body_ratio = d_body / d_rng
         d_wick_ratio = (d_rng - d_body) / d_rng
-        if not (d_body_ratio > min_body_ratio and d_wick_ratio <= max_wick_ratio):
-            continue
 
         d_top = d_h[i] + tol * d_rng
         d_bot = d_l[i] - tol * d_rng
@@ -297,7 +296,7 @@ def main():
         else:
             st.caption("Forex: no H4 big candle gain limit")
         st.caption(
-            "Filter: Candle body > 70% & total wick <= 30% (applied to both D1 & H4 impulse candles)."
+            "Filter: Body > 70% & total wick <= 30% applied to H4 impulse candle only (not D1)."
         )
         go = st.button("Run scan", type="primary")
 
