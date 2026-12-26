@@ -1,4 +1,4 @@
-"""Rectangle consolidation scanner (crypto + forex), all timeframes: 4h / 8h / 1d.
+"""Rectangle consolidation scanner (crypto + forex), timeframes: 4h and 8h only.
 
 Lists all confirmed breakouts from the past 3 months (default 90 days)
 where price subsequently moved up at least 20% from the breakout close.
@@ -11,10 +11,10 @@ import requests
 import streamlit as st
 
 BINANCE = "https://data-api.binance.vision/api/v3"
-TF = {"4h": pd.Timedelta("4h"), "8h": pd.Timedelta("8h"), "1d": pd.Timedelta("1d")}
+TF = {"4h": pd.Timedelta("4h"), "8h": pd.Timedelta("8h")}
 STABLES = {"USDC", "FDUSD", "TUSD", "DAI", "USDP", "EUR", "USD1", "USDE"}
 # big candle gain limits for crypto: (minimum, maximum)
-LIMITS = {"4h": (0.10, 0.50), "8h": (0.15, 0.60), "1d": (0.20, 0.60)}
+LIMITS = {"4h": (0.10, 0.50), "8h": (0.15, 0.60)}
 FOREX = (
     "EURUSD GBPUSD USDJPY USDCHF USDCAD AUDUSD NZDUSD EURGBP EURJPY EURCHF "
     "EURAUD EURCAD EURNZD GBPJPY GBPCHF GBPAUD GBPCAD GBPNZD AUDJPY AUDNZD "
@@ -178,10 +178,8 @@ def forex_candles(pair, tf, lookback_days=90, max_n=80):
     import yfinance as yf
 
     days_needed = max(lookback_days + max_n + 40, 200)
-    period = f"{days_needed}d" if tf == "1d" else f"{min(days_needed, 700)}d"
-    interval = "1d" if tf == "1d" else "1h"
-
-    df = yf.Ticker(f"{pair}=X").history(period=period, interval=interval)
+    period = f"{min(days_needed, 700)}d"
+    df = yf.Ticker(f"{pair}=X").history(period=period, interval="1h")
     if df.empty:
         raise ValueError("No data from Yahoo")
     df = df[["Open", "High", "Low", "Close"]].rename(columns=str.lower)
@@ -189,16 +187,16 @@ def forex_candles(pair, tf, lookback_days=90, max_n=80):
         df.index = df.index.tz_localize("UTC")
     else:
         df.index = df.index.tz_convert("UTC")
-    if tf != "1d":  # Yahoo has no 4h/8h forex feed here, so build from 1h
-        df = (
-            df.resample(tf)
-            .agg({"open": "first", "high": "max", "low": "min", "close": "last"})
-            .dropna()
-        )
+    # Yahoo has no native 4h/8h forex feed here, so resample from 1h in UTC
+    df = (
+        df.resample(tf)
+        .agg({"open": "first", "high": "max", "low": "min", "close": "last"})
+        .dropna()
+    )
     return df
 
 
-def scan_all_timeframes(symbols, loader, market, settings, progress):
+def scan_timeframes(symbols, loader, market, settings, progress):
     timeframes = list(TF.keys())
     total_tasks = len(symbols) * len(timeframes)
     done = 0
@@ -235,8 +233,8 @@ def scan_all_timeframes(symbols, loader, market, settings, progress):
 
 # ---------- UI ----------
 def main():
-    st.set_page_config(page_title="Box Breakout Backtest Scanner", layout="wide")
-    st.title("Confirmed Box Breakout Scanner (4h / 8h / 1d)")
+    st.set_page_config(page_title="Box Breakout Scanner (4h / 8h)", layout="wide")
+    st.title("Confirmed Box Breakout Scanner (4h & 8h)")
     with st.sidebar:
         market = st.radio("Market", ["Crypto", "Forex"])
         if market == "Crypto":
@@ -257,7 +255,7 @@ def main():
         else:
             st.caption("Forex: no big candle gain limits")
         st.caption(
-            f"Scans 4h, 8h, and 1d over the last {lookback_days} days "
+            f"Scans 4h and 8h only over the last {lookback_days} days "
             f"for breakouts that gained >= {min_post_pct:.0f}%."
         )
         go = st.button("Run scan", type="primary")
@@ -283,7 +281,7 @@ def main():
         if not symbols:
             st.warning("No pairs match. Lower the minimum volume.")
             return
-        hits, errors = scan_all_timeframes(symbols, loader, market, settings, st.progress(0.0))
+        hits, errors = scan_timeframes(symbols, loader, market, settings, st.progress(0.0))
         st.session_state.result = (market, len(symbols), lookback_days, min_post_pct, hits, errors)
 
     if "result" not in st.session_state:
@@ -293,7 +291,7 @@ def main():
     market, total, lb_days, min_pct, hits, errors = st.session_state.result
     st.subheader(
         f"{len(hits)} confirmed setups (>= {min_pct:.0f}% after breakout) in last {lb_days} days "
-        f"— {total} {market.lower()} pairs scanned"
+        f"— {total} {market.lower()} pairs scanned (4h & 8h)"
     )
     if errors:
         with st.expander(f"{len(errors)} pair-timeframe scans failed to load"):
@@ -327,13 +325,13 @@ def main():
         st.download_button(
             "Download CSV",
             table.to_csv(index=False).encode("utf-8"),
-            f"confirmed_breakouts_{market.lower()}_{lb_days}d_min{int(min_pct)}pct.csv",
+            f"confirmed_breakouts_{market.lower()}_{lb_days}d_4h_8h_min{int(min_pct)}pct.csv",
             mime="text/csv",
         )
     else:
         st.info(
             f"No confirmed breakouts with >= {min_pct:.0f}% follow-through found "
-            f"in the last {lb_days} days."
+            f"in the last {lb_days} days on 4h or 8h."
         )
 
 
