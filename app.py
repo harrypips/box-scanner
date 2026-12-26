@@ -584,7 +584,7 @@ def main():
 
     tab_all, tab_h4, tab_h8, tab_bo = st.tabs(
         [
-            f"All H4/H8 Shortlisted ({len(combined_hits)})",
+            f"All Shortlisted ({len({r['pair'] for r in combined_hits} | {r['pair'] for r in breakout_hits})})",
             f"D1 -> H4 Details ({len(hits_h4)})",
             f"D1 -> H8 Details ({len(hits_h8)})",
             f"D1 >={d1_min_gain_pct:.0f}% Breakout ({len(breakout_hits)})",
@@ -592,22 +592,43 @@ def main():
     )
 
     with tab_all:
-        if combined_hits:
-            df_all = pd.DataFrame(combined_hits).sort_values(["criteria_met", "pair"])
-            df_all["chart"] = "https://www.tradingview.com/chart/?symbol=" + prefix + df_all.pair
+        # Single unified list of all shortlisted coins across H4, H8, and D1 >=20% breakout
+        unified_map = {}
+        for r in combined_hits:
+            sym = r["pair"]
+            unified_map[sym] = {
+                "pair": sym,
+                "matched": r["criteria_met"],
+                "last_close": r["last_close"],
+            }
+        for r in breakout_hits:
+            sym = r["pair"]
+            tag = f"D1 >={d1_min_gain_pct:.0f}% Breakout"
+            if sym in unified_map:
+                unified_map[sym]["matched"] = f"{unified_map[sym]['matched']} + {tag}"
+            else:
+                unified_map[sym] = {
+                    "pair": sym,
+                    "matched": tag,
+                    "last_close": r["last_close"],
+                }
+
+        if unified_map:
+            df_single = pd.DataFrame(list(unified_map.values())).sort_values("pair")
+            df_single["chart"] = "https://www.tradingview.com/chart/?symbol=" + prefix + df_single.pair
             st.dataframe(
-                df_all,
+                df_single[["pair", "matched", "last_close", "chart"]],
                 hide_index=True,
                 column_config={"chart": st.column_config.LinkColumn(display_text="Open")},
             )
             st.download_button(
-                "Download Combined CSV",
-                df_all.to_csv(index=False).encode("utf-8"),
-                f"d1_h4_h8_combined_{market.lower()}.csv",
+                "Download All Shortlisted CSV",
+                df_single[["pair", "matched", "last_close", "chart"]].to_csv(index=False).encode("utf-8"),
+                f"all_shortlisted_{market.lower()}.csv",
                 mime="text/csv",
             )
         else:
-            st.info("No pairs matched either the D1 -> H4 or D1 -> H8 criteria.")
+            st.info("No pairs matched any scanner criteria.")
 
     with tab_h4:
         _render_detail_table(hits_h4, prefix, market, "H4")
