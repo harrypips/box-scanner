@@ -1,13 +1,14 @@
 """Multi-timeframe (D1 -> H4) bullish consolidation scanner (crypto + forex).
 
 Exact 5-step logic per pair (closed candles only):
-  1. Scan for a bullish daily (D1) candle (close > open).
+  1. Scan for a bullish daily (D1) candle (close > open) with body > 70% of range
+     and total wick <= 30% of range.
   2. There are at least `min_d1_inside` (default 3) subsequent D1 candles
      whose open AND close stay within the bullish D1 candle's [low, high] range
      (with optional tolerance).
   3. Inside that bullish D1 candle's UTC day window, check whether there is a
      big bullish H4 candle (body > 0, body >= body_mult * avg_body,
-     body / range >= body_ratio, and within gain limits for crypto).
+     body > 70% of range / total wick <= 30% of range, and within gain limits for crypto).
   4. Check whether there are at least `min_h4_inside` (default 10) subsequent
      H4 candles closing within that big bullish H4 candle's [low, high] range
      (with optional tolerance).
@@ -36,7 +37,8 @@ FOREX = (
 
 # Fixed impulse candle parameters
 IMPULSE_BODY_MULT = 2.5
-IMPULSE_BODY_RATIO = 0.65
+MIN_BODY_RATIO = 0.70  # Body must be > 70% of total candle range (total wick <= 30%)
+MAX_WICK_RATIO = 0.30
 CLOSE_TOLERANCE = 0.04
 
 
@@ -49,17 +51,19 @@ def find_d1_h4_setup(
     min_h4_inside=10,
     max_h4_inside=80,
     body_mult=IMPULSE_BODY_MULT,
-    body_ratio=IMPULSE_BODY_RATIO,
+    min_body_ratio=MIN_BODY_RATIO,
+    max_wick_ratio=MAX_WICK_RATIO,
     tol=CLOSE_TOLERANCE,
     min_h4_gain=0.0,
     max_h4_gain=10.0,
 ):
     """
     Evaluate the 5-step D1 + H4 setup on closed candles:
-      1. Bullish D1 candle `i` (close > open).
+      1. Bullish D1 candle `i` (close > open, body > 70% of range, wick <= 30%).
       2. At least `min_d1_inside` subsequent D1 candles have BOTH open and close
          within [d1_low - tol*d1_rng, d1_high + tol*d1_rng].
-      3. Within that D1 candle's UTC day, find a big bullish H4 impulse candle `k`.
+      3. Within that D1 candle's UTC day, find a big bullish H4 impulse candle `k`
+         (body > 70% of range, wick <= 30%).
       4. At least `min_h4_inside` subsequent H4 candles after `k` close within
          [h4_low - tol*h4_rng, h4_high + tol*h4_rng].
       5. Return the active match if found, else None.
@@ -76,16 +80,18 @@ def find_d1_h4_setup(
 
     h4_avg_body = (df_h4.close - df_h4.open).abs().rolling(20).mean().shift(1).to_numpy()
 
-    # Check candidate bullish D1 candles (most recent valid range first or oldest active)
+    # Check candidate bullish D1 candles
     start_d1 = max(0, d_n - max_d1_inside - 2)
     end_d1 = d_n - min_d1_inside
     for i in range(start_d1, end_d1):
-        # Step 1: Bullish daily candle
-        if not (d_c[i] > d_o[i]):
-            continue
-
+        # Step 1: Bullish daily candle with body > 70% and total wick <= 30%
+        d_body = d_c[i] - d_o[i]
         d_rng = d_h[i] - d_l[i]
-        if d_rng <= 0:
+        if not (d_body > 0 and d_rng > 0):
+            continue
+        d_body_ratio = d_body / d_rng
+        d_wick_ratio = (d_rng - d_body) / d_rng
+        if not (d_body_ratio > min_body_ratio and d_wick_ratio <= max_wick_ratio):
             continue
 
         d_top = d_h[i] + tol * d_rng
@@ -119,11 +125,15 @@ def find_d1_h4_setup(
             rng = h_h[k] - h_l[k]
             if pd.isna(h4_avg_body[k]) or h4_avg_body[k] <= 0:
                 continue
+            if not (body > 0 and rng > 0):
+                continue
+
+            h4_body_ratio = body / rng
+            h4_wick_ratio = (rng - body) / rng
             if not (
-                body > 0
-                and rng > 0
-                and body >= body_mult * h4_avg_body[k]
-                and body / rng >= body_ratio
+                body >= body_mult * h4_avg_body[k]
+                and h4_body_ratio > min_body_ratio
+                and h4_wick_ratio <= max_wick_ratio
                 and h_c[k] < 2 * h_o[k]  # skip >=100% spike candles
             ):
                 continue
@@ -154,8 +164,12 @@ def find_d1_h4_setup(
             return {
                 "status": status,
                 "d1_date": day_start.strftime("%Y-%m-%d UTC"),
+                "d1_body_%": round(float(d_body_ratio) * 100, 1),
+                "d1_wick_%": round(float(d_wick_ratio) * 100, 1),
                 "d1_inside_days": d1_inside_count,
                 "h4_impulse_time": df_h4.index[k].strftime("%Y-%m-%d %H:%M UTC"),
+                "h4_body_%": round(float(h4_body_ratio) * 100, 1),
+                "h4_wick_%": round(float(h4_wick_ratio) * 100, 1),
                 "h4_inside_candles": box_count,
                 "h4_gain_%": round(float(h4_gain) * 100, 2),
                 "d1_high": round(float(d_h[i]), 6),
@@ -283,8 +297,7 @@ def main():
         else:
             st.caption("Forex: no H4 big candle gain limit")
         st.caption(
-            "Steps: Bullish D1 -> >=3 D1 candles open/close inside -> "
-            "Big bullish H4 inside that day -> >=10 H4 candles inside H4 box."
+            "Filter: Candle body > 70% & total wick <= 30% (applied to both D1 & H4 impulse candles)."
         )
         go = st.button("Run scan", type="primary")
 
@@ -295,7 +308,8 @@ def main():
             min_h4_inside=min_h4_inside,
             max_h4_inside=max_h4_inside,
             body_mult=IMPULSE_BODY_MULT,
-            body_ratio=IMPULSE_BODY_RATIO,
+            min_body_ratio=MIN_BODY_RATIO,
+            max_wick_ratio=MAX_WICK_RATIO,
             tol=CLOSE_TOLERANCE,
         )
         try:
@@ -327,8 +341,12 @@ def main():
             "pair",
             "status",
             "d1_date",
+            "d1_body_%",
+            "d1_wick_%",
             "d1_inside_days",
             "h4_impulse_time",
+            "h4_body_%",
+            "h4_wick_%",
             "h4_inside_candles",
             "h4_gain_%",
             "d1_high",
