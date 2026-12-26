@@ -1,18 +1,17 @@
-"""Multi-timeframe (D1 -> H4) bullish consolidation scanner (crypto + forex).
+"""Multi-timeframe (D1 -> H4 & D1 -> H8) bullish consolidation scanner (crypto + forex).
 
-Exact 5-step logic per pair (closed candles only):
-  1. Scan for a bullish daily (D1) candle (close > open).
-     (No 70% body / 30% wick restriction on the D1 candle.)
-  2. There are at least `min_d1_inside` (default 3) subsequent D1 candles
-     whose open AND close stay within the bullish D1 candle's [low, high] range
-     (with optional tolerance).
-  3. Inside that bullish D1 candle's UTC day window, check whether there is a
-     big bullish H4 candle (body > 0, body >= body_mult * avg_body,
-     body > 70% of range / total wick <= 30% of range, and within gain limits for crypto).
-  4. Check whether there are at least `min_h4_inside` (default 10) subsequent
-     H4 candles closing within that big bullish H4 candle's [low, high] range
-     (with optional tolerance).
-  5. If all conditions hold, shortlist the pair.
+Runs BOTH scanners on the exact same pair list in a single scan:
+  - Scanner 1 (D1 -> H4): Bullish D1 anchor + >=3 D1 inside candles (open & close inside),
+    containing a big bullish H4 impulse candle (body > 70% of range, total wick <= 30%,
+    body >= 2.5 * avg_body, crypto gain 10%-50%) with >=10 H4 candles inside its range.
+  - Scanner 2 (D1 -> H8): Exact same D1 and impulse/box conditions applied to H8
+    (body > 70% of range, total wick <= 30%, body >= 2.5 * avg_body, crypto gain 15%-60%)
+    with >=10 H8 candles inside its range.
+
+Each shortlisted pair is labeled with whether it fulfills:
+  - "H4 only"
+  - "H8 only"
+  - "Both (H4 & H8)"
 """
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -24,10 +23,12 @@ import streamlit as st
 BINANCE = "https://data-api.binance.vision/api/v3"
 D1_TF = pd.Timedelta("1d")
 H4_TF = pd.Timedelta("4h")
+H8_TF = pd.Timedelta("8h")
 STABLES = {"USDC", "FDUSD", "TUSD", "DAI", "USDP", "EUR", "USD1", "USDE"}
 
-# Big bullish H4 impulse candle gain limits for crypto: (minimum, maximum)
+# Big bullish impulse candle gain limits for crypto: (minimum, maximum)
 H4_LIMITS = (0.10, 0.50)
+H8_LIMITS = (0.15, 0.60)
 
 FOREX = (
     "EURUSD GBPUSD USDJPY USDCHF USDCAD AUDUSD NZDUSD EURGBP EURJPY EURCHF "
@@ -35,52 +36,52 @@ FOREX = (
     "AUDCAD AUDCHF NZDJPY NZDCAD NZDCHF CADJPY CADCHF CHFJPY"
 ).split()
 
-# Fixed impulse candle parameters (body > 70% / wick <= 30% applies to H4 only)
+# Fixed impulse candle parameters (body > 70% / wick <= 30% applies to H4 & H8 impulse candles only)
 IMPULSE_BODY_MULT = 2.5
-MIN_BODY_RATIO = 0.70  # H4 body must be > 70% of total candle range (total wick <= 30%)
+MIN_BODY_RATIO = 0.70
 MAX_WICK_RATIO = 0.30
 CLOSE_TOLERANCE = 0.04
 
 
 # ---------- pattern ----------
-def find_d1_h4_setup(
+def find_d1_ltf_setup(
     df_d1,
-    df_h4,
+    df_ltf,
+    ltf_label="H4",
     min_d1_inside=3,
     max_d1_inside=30,
-    min_h4_inside=10,
-    max_h4_inside=80,
+    min_ltf_inside=10,
+    max_ltf_inside=80,
     body_mult=IMPULSE_BODY_MULT,
     min_body_ratio=MIN_BODY_RATIO,
     max_wick_ratio=MAX_WICK_RATIO,
     tol=CLOSE_TOLERANCE,
-    min_h4_gain=0.0,
-    max_h4_gain=10.0,
+    min_ltf_gain=0.0,
+    max_ltf_gain=10.0,
 ):
     """
-    Evaluate the 5-step D1 + H4 setup on closed candles:
-      1. Bullish D1 candle `i` (close > open).
+    Evaluate the 5-step D1 -> LTF (H4 or H8) setup on closed candles:
+      1. Bullish D1 candle `i` (close > open). No 70% body / 30% wick filter on D1.
       2. At least `min_d1_inside` subsequent D1 candles have BOTH open and close
          within [d1_low - tol*d1_rng, d1_high + tol*d1_rng].
-      3. Within that D1 candle's UTC day, find a big bullish H4 impulse candle `k`
-         (body > 70% of range, total wick <= 30% of range).
-      4. At least `min_h4_inside` subsequent H4 candles after `k` close within
-         [h4_low - tol*h4_rng, h4_high + tol*h4_rng].
+      3. Within that D1 candle's UTC day, find a big bullish LTF (H4/H8) impulse candle `k`
+         (body >= body_mult * avg_body, body > 70% of range, total wick <= 30% of range).
+      4. At least `min_ltf_inside` subsequent LTF candles after `k` close within
+         [ltf_low - tol*ltf_rng, ltf_high + tol*ltf_rng].
       5. Return the active match if found, else None.
     """
-    if df_d1 is None or df_h4 is None:
+    if df_d1 is None or df_ltf is None:
         return None
-    if len(df_d1) < min_d1_inside + 2 or len(df_h4) < 20 + min_h4_inside + 1:
+    if len(df_d1) < min_d1_inside + 2 or len(df_ltf) < 20 + min_ltf_inside + 1:
         return None
 
     d_o, d_h, d_l, d_c = (df_d1[x].to_numpy() for x in ("open", "high", "low", "close"))
-    h_o, h_h, h_l, h_c = (df_h4[x].to_numpy() for x in ("open", "high", "low", "close"))
+    l_o, l_h, l_l, l_c = (df_ltf[x].to_numpy() for x in ("open", "high", "low", "close"))
     d_n = len(df_d1)
-    h_n = len(df_h4)
+    l_n = len(df_ltf)
 
-    h4_avg_body = (df_h4.close - df_h4.open).abs().rolling(20).mean().shift(1).to_numpy()
+    ltf_avg_body = (df_ltf.close - df_ltf.open).abs().rolling(20).mean().shift(1).to_numpy()
 
-    # Check candidate bullish D1 candles
     start_d1 = max(0, d_n - max_d1_inside - 2)
     end_d1 = d_n - min_d1_inside
     for i in range(start_d1, end_d1):
@@ -109,74 +110,79 @@ def find_d1_h4_setup(
         if not (opens_in.all() and closes_in.all()):
             continue
 
-        # Step 3: Check if that bullish D1 candle contains a big bullish H4 candle
+        # Step 3: Check if that bullish D1 candle contains a big bullish H4/H8 candle
         day_start = df_d1.index[i]
         day_end = day_start + D1_TF
-        h4_indices = [
-            idx for idx in range(20, h_n - min_h4_inside)
-            if day_start <= df_h4.index[idx] < day_end
+        ltf_indices = [
+            idx for idx in range(20, l_n - min_ltf_inside)
+            if day_start <= df_ltf.index[idx] < day_end
         ]
-        if not h4_indices:
+        if not ltf_indices:
             continue
 
-        for k in h4_indices:
-            body = h_c[k] - h_o[k]
-            rng = h_h[k] - h_l[k]
-            if pd.isna(h4_avg_body[k]) or h4_avg_body[k] <= 0:
+        for k in ltf_indices:
+            body = l_c[k] - l_o[k]
+            rng = l_h[k] - l_l[k]
+            if pd.isna(ltf_avg_body[k]) or ltf_avg_body[k] <= 0:
                 continue
             if not (body > 0 and rng > 0):
                 continue
 
-            h4_body_ratio = body / rng
-            h4_wick_ratio = (rng - body) / rng
+            ltf_body_ratio = body / rng
+            ltf_wick_ratio = (rng - body) / rng
             if not (
-                body >= body_mult * h4_avg_body[k]
-                and h4_body_ratio > min_body_ratio
-                and h4_wick_ratio <= max_wick_ratio
-                and h_c[k] < 2 * h_o[k]  # skip >=100% spike candles
+                body >= body_mult * ltf_avg_body[k]
+                and ltf_body_ratio > min_body_ratio
+                and ltf_wick_ratio <= max_wick_ratio
+                and l_c[k] < 2 * l_o[k]  # skip >=100% spike candles
             ):
                 continue
 
-            h4_gain = h_c[k] / h_o[k] - 1
-            if not min_h4_gain <= round(h4_gain, 6) <= max_h4_gain:
+            ltf_gain = l_c[k] / l_o[k] - 1
+            if not min_ltf_gain <= round(ltf_gain, 6) <= max_ltf_gain:
                 continue
 
-            # Step 4: At least `min_h4_inside` H4 candles within range of bullish H4 candle
-            h_top = h_h[k] + tol * rng
-            h_bot = h_l[k] - tol * rng
-            h_after = h_c[k + 1 :]
-            h4_inside_count = len(h_after)
-            if h4_inside_count < min_h4_inside or h4_inside_count > max_h4_inside:
+            # Step 4: At least `min_ltf_inside` candles within range of bullish H4/H8 candle
+            l_top = l_h[k] + tol * rng
+            l_bot = l_l[k] - tol * rng
+            l_after = l_c[k + 1 :]
+            ltf_inside_count = len(l_after)
+            if ltf_inside_count < min_ltf_inside or ltf_inside_count > max_ltf_inside:
                 continue
 
-            inside = (h_after >= h_bot) & (h_after <= h_top)
+            inside = (l_after >= l_bot) & (l_after <= l_top)
             if inside.all():
                 status = "Coiling"
-                box_count = h4_inside_count
-            elif inside[:-1].all() and h_after[-1] > h_top and (h4_inside_count - 1) >= min_h4_inside:
+                box_count = ltf_inside_count
+            elif (
+                inside[:-1].all()
+                and l_after[-1] > l_top
+                and (ltf_inside_count - 1) >= min_ltf_inside
+            ):
                 status = "Breakout"
-                box_count = h4_inside_count - 1
+                box_count = ltf_inside_count - 1
             else:
                 continue
 
-            # Step 5: Shortlist pair
+            # Step 5: Match found
             return {
+                "tf": ltf_label,
                 "status": status,
                 "d1_date": day_start.strftime("%Y-%m-%d UTC"),
                 "d1_body_%": round(float(d_body_ratio) * 100, 1),
                 "d1_wick_%": round(float(d_wick_ratio) * 100, 1),
                 "d1_inside_days": d1_inside_count,
-                "h4_impulse_time": df_h4.index[k].strftime("%Y-%m-%d %H:%M UTC"),
-                "h4_body_%": round(float(h4_body_ratio) * 100, 1),
-                "h4_wick_%": round(float(h4_wick_ratio) * 100, 1),
-                "h4_inside_candles": box_count,
-                "h4_gain_%": round(float(h4_gain) * 100, 2),
+                "impulse_time": df_ltf.index[k].strftime("%Y-%m-%d %H:%M UTC"),
+                "body_%": round(float(ltf_body_ratio) * 100, 1),
+                "wick_%": round(float(ltf_wick_ratio) * 100, 1),
+                "inside_candles": box_count,
+                "gain_%": round(float(ltf_gain) * 100, 2),
                 "d1_high": round(float(d_h[i]), 6),
                 "d1_low": round(float(d_l[i]), 6),
-                "h4_box_high": round(float(h_h[k]), 6),
-                "h4_box_low": round(float(h_l[k]), 6),
-                "last_close": round(float(h_c[-1]), 6),
-                "to_h4_top_%": round((h_h[k] - h_c[-1]) / h_c[-1] * 100, 2),
+                "box_high": round(float(l_h[k]), 6),
+                "box_low": round(float(l_l[k]), 6),
+                "last_close": round(float(l_c[-1]), 6),
+                "to_top_%": round((l_h[k] - l_c[-1]) / l_c[-1] * 100, 2),
             }
 
     return None
@@ -219,8 +225,11 @@ def forex_candles(pair, tf):
 
     if tf == "1d":
         df = yf.Ticker(f"{pair}=X").history(period="120d", interval="1d")
-    else:
+    elif tf == "4h":
         df = yf.Ticker(f"{pair}=X").history(period="90d", interval="1h")
+    else:  # 8h
+        df = yf.Ticker(f"{pair}=X").history(period="160d", interval="1h")
+
     if df.empty:
         raise ValueError("No data from Yahoo")
     df = df[["Open", "High", "Low", "Close"]].rename(columns=str.lower)
@@ -228,77 +237,192 @@ def forex_candles(pair, tf):
         df.index = df.index.tz_localize("UTC")
     else:
         df.index = df.index.tz_convert("UTC")
-    if tf == "4h":
+
+    if tf in ("4h", "8h"):
         df = (
-            df.resample("4h")
+            df.resample(tf)
             .agg({"open": "first", "high": "max", "low": "min", "close": "last"})
             .dropna()
         )
     return df
 
 
-def scan_d1_h4(symbols, market, settings, progress):
+def scan_d1_h4_h8(symbols, market, settings, progress):
     total = max(1, len(symbols))
     done = 0
-    hits, errors = [], []
+    hits_h4, hits_h8, combined_hits, errors = [], [], [], []
     now = pd.Timestamp.now(tz="UTC")
 
-    min_h4_gain, max_h4_gain = H4_LIMITS if market == "Crypto" else (0.0, 10.0)
-    run_settings = {**settings, "min_h4_gain": min_h4_gain, "max_h4_gain": max_h4_gain}
+    h4_min_gain, h4_max_gain = H4_LIMITS if market == "Crypto" else (0.0, 10.0)
+    h8_min_gain, h8_max_gain = H8_LIMITS if market == "Crypto" else (0.0, 10.0)
 
     def one(sym):
         try:
             if market == "Crypto":
                 df_d1 = crypto_candles(sym, "1d", limit=120)
                 df_h4 = crypto_candles(sym, "4h", limit=250)
+                df_h8 = crypto_candles(sym, "8h", limit=250)
             else:
                 df_d1 = forex_candles(sym, "1d")
                 df_h4 = forex_candles(sym, "4h")
+                df_h8 = forex_candles(sym, "8h")
 
             # Closed candles only
             df_d1 = df_d1[df_d1.index + D1_TF <= now]
             df_h4 = df_h4[df_h4.index + H4_TF <= now]
+            df_h8 = df_h8[df_h8.index + H8_TF <= now]
 
-            hit = find_d1_h4_setup(df_d1, df_h4, **run_settings)
-            return sym, hit, None
+            h4_hit = find_d1_ltf_setup(
+                df_d1,
+                df_h4,
+                ltf_label="H4",
+                min_d1_inside=settings["min_d1_inside"],
+                max_d1_inside=settings["max_d1_inside"],
+                min_ltf_inside=settings["min_h4_inside"],
+                max_ltf_inside=settings["max_h4_inside"],
+                body_mult=settings["body_mult"],
+                min_body_ratio=settings["min_body_ratio"],
+                max_wick_ratio=settings["max_wick_ratio"],
+                tol=settings["tol"],
+                min_ltf_gain=h4_min_gain,
+                max_ltf_gain=h4_max_gain,
+            )
+
+            h8_hit = find_d1_ltf_setup(
+                df_d1,
+                df_h8,
+                ltf_label="H8",
+                min_d1_inside=settings["min_d1_inside"],
+                max_d1_inside=settings["max_d1_inside"],
+                min_ltf_inside=settings["min_h8_inside"],
+                max_ltf_inside=settings["max_h8_inside"],
+                body_mult=settings["body_mult"],
+                min_body_ratio=settings["min_body_ratio"],
+                max_wick_ratio=settings["max_wick_ratio"],
+                tol=settings["tol"],
+                min_ltf_gain=h8_min_gain,
+                max_ltf_gain=h8_max_gain,
+            )
+            return sym, h4_hit, h8_hit, None
         except Exception as e:
-            return sym, None, str(e)
+            return sym, None, None, str(e)
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        for sym, hit, err in pool.map(one, symbols):
+        for sym, h4_hit, h8_hit, err in pool.map(one, symbols):
             done += 1
-            progress.progress(done / total, f"[D1->H4] {done}/{total} {sym}")
-            if hit:
-                hits.append({"pair": sym, **hit})
+            progress.progress(done / total, f"[D1->H4 & H8] {done}/{total} {sym}")
             if err:
                 errors.append(f"{sym}: {err}")
-    return hits, errors
+                continue
+            if not h4_hit and not h8_hit:
+                continue
+
+            if h4_hit and h8_hit:
+                criteria_met = "Both (H4 & H8)"
+            elif h4_hit:
+                criteria_met = "H4 only"
+            else:
+                criteria_met = "H8 only"
+
+            if h4_hit:
+                hits_h4.append({"pair": sym, "criteria_met": criteria_met, **h4_hit})
+            if h8_hit:
+                hits_h8.append({"pair": sym, "criteria_met": criteria_met, **h8_hit})
+
+            primary = h4_hit or h8_hit
+            combined_hits.append(
+                {
+                    "pair": sym,
+                    "criteria_met": criteria_met,
+                    "h4_status": h4_hit["status"] if h4_hit else "-",
+                    "h8_status": h8_hit["status"] if h8_hit else "-",
+                    "h4_d1_date": h4_hit["d1_date"] if h4_hit else "-",
+                    "h8_d1_date": h8_hit["d1_date"] if h8_hit else "-",
+                    "h4_inside": h4_hit["inside_candles"] if h4_hit else "-",
+                    "h8_inside": h8_hit["inside_candles"] if h8_hit else "-",
+                    "h4_gain_%": h4_hit["gain_%"] if h4_hit else None,
+                    "h8_gain_%": h8_hit["gain_%"] if h8_hit else None,
+                    "last_close": primary["last_close"],
+                }
+            )
+
+    return combined_hits, hits_h4, hits_h8, errors
 
 
 # ---------- UI ----------
+def _render_detail_table(hits, prefix, market, label):
+    if not hits:
+        st.info(f"No pairs matched the D1 -> {label} conditions on the latest closed candles.")
+        return
+    table = pd.DataFrame(hits).sort_values(["criteria_met", "status", "to_top_%"])
+    table["chart"] = "https://www.tradingview.com/chart/?symbol=" + prefix + table.pair
+    cols = [
+        "pair",
+        "criteria_met",
+        "status",
+        "d1_date",
+        "d1_body_%",
+        "d1_wick_%",
+        "d1_inside_days",
+        "impulse_time",
+        "body_%",
+        "wick_%",
+        "inside_candles",
+        "gain_%",
+        "d1_high",
+        "d1_low",
+        "box_high",
+        "box_low",
+        "last_close",
+        "to_top_%",
+        "chart",
+    ]
+    table = table[cols]
+    st.dataframe(
+        table,
+        hide_index=True,
+        column_config={"chart": st.column_config.LinkColumn(display_text="Open")},
+    )
+    st.download_button(
+        f"Download {label} CSV",
+        table.to_csv(index=False).encode("utf-8"),
+        f"d1_{label.lower()}_shortlist_{market.lower()}.csv",
+        mime="text/csv",
+    )
+
+
 def main():
-    st.set_page_config(page_title="D1 -> H4 Consolidation Scanner", layout="wide")
-    st.title("D1 Bullish Inside-Day + H4 Impulse Box Scanner")
+    st.set_page_config(page_title="D1 -> H4 & H8 Consolidation Scanner", layout="wide")
+    st.title("D1 Bullish Inside-Day + H4 & H8 Impulse Box Scanner")
 
     with st.sidebar:
         market = st.radio("Market", ["Crypto", "Forex"])
         if market == "Crypto":
             quote = st.selectbox("Quote currency", ["USDT", "USDC", "BTC"])
 
+        st.markdown("### D1 Anchor Rules (Shared)")
         min_d1_inside = st.slider("Min daily candles inside D1 bullish bar", 3, 15, 3)
         max_d1_inside = st.slider("Max daily candles inside D1 bullish bar", 5, 60, 30)
+
+        st.markdown("### H4 Scanner Rules")
         min_h4_inside = st.slider("Min H4 candles inside H4 bullish bar", 5, 40, 10)
         max_h4_inside = st.slider("Max H4 candles inside H4 bullish bar", 20, 120, 80)
 
+        st.markdown("### H8 Scanner Rules")
+        min_h8_inside = st.slider("Min H8 candles inside H8 bullish bar", 5, 40, 10)
+        max_h8_inside = st.slider("Max H8 candles inside H8 bullish bar", 20, 120, 80)
+
         if market == "Crypto":
-            lo, hi = H4_LIMITS
-            st.caption(f"Crypto big H4 candle gain limit: {lo:.0%}-{hi:.0%}")
+            st.caption(
+                f"Crypto impulse gain limits — H4: {H4_LIMITS[0]:.0%}-{H4_LIMITS[1]:.0%} | "
+                f"H8: {H8_LIMITS[0]:.0%}-{H8_LIMITS[1]:.0%}"
+            )
         else:
-            st.caption("Forex: no H4 big candle gain limit")
+            st.caption("Forex: no H4/H8 big candle gain limit")
         st.caption(
-            "Filter: Body > 70% & total wick <= 30% applied to H4 impulse candle only (not D1)."
+            "Filter: Body > 70% & total wick <= 30% applied to H4 & H8 impulse candles only (not D1)."
         )
-        go = st.button("Run scan", type="primary")
+        go = st.button("Run scan (H4 + H8)", type="primary")
 
     if go:
         settings = dict(
@@ -306,6 +430,8 @@ def main():
             max_d1_inside=max_d1_inside,
             min_h4_inside=min_h4_inside,
             max_h4_inside=max_h4_inside,
+            min_h8_inside=min_h8_inside,
+            max_h8_inside=max_h8_inside,
             body_mult=IMPULSE_BODY_MULT,
             min_body_ratio=MIN_BODY_RATIO,
             max_wick_ratio=MAX_WICK_RATIO,
@@ -319,57 +445,72 @@ def main():
         if not symbols:
             st.warning("No pairs found.")
             return
-        hits, errors = scan_d1_h4(symbols, market, settings, st.progress(0.0))
-        st.session_state.d1_h4_result = (market, len(symbols), hits, errors)
+        combined_hits, hits_h4, hits_h8, errors = scan_d1_h4_h8(
+            symbols, market, settings, st.progress(0.0)
+        )
+        st.session_state.d1_h4_h8_result = (
+            market,
+            len(symbols),
+            combined_hits,
+            hits_h4,
+            hits_h8,
+            errors,
+        )
 
-    if "d1_h4_result" not in st.session_state:
-        st.info("Choose your settings, then press **Run scan**.")
+    if "d1_h4_h8_result" not in st.session_state:
+        st.info("Choose your settings, then press **Run scan (H4 + H8)**.")
         return
 
-    market, total, hits, errors = st.session_state.d1_h4_result
-    st.subheader(f"{len(hits)} shortlisted pairs ({total} {market.lower()} pairs scanned)")
+    market, total, combined_hits, hits_h4, hits_h8, errors = st.session_state.d1_h4_h8_result
+    prefix = "BINANCE:" if market == "Crypto" else "FX:"
+
+    both_count = sum(1 for r in combined_hits if r["criteria_met"] == "Both (H4 & H8)")
+    h4_only_count = sum(1 for r in combined_hits if r["criteria_met"] == "H4 only")
+    h8_only_count = sum(1 for r in combined_hits if r["criteria_met"] == "H8 only")
+
+    st.subheader(
+        f"{len(combined_hits)} shortlisted pairs ({total} {market.lower()} pairs scanned)"
+    )
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Both (H4 & H8)", both_count)
+    c2.metric("H4 only", h4_only_count)
+    c3.metric("H8 only", h8_only_count)
+
     if errors:
         with st.expander(f"{len(errors)} pair scans failed to load"):
             st.write(errors[:50])
 
-    if hits:
-        table = pd.DataFrame(hits).sort_values(["status", "to_h4_top_%"])
-        prefix = "BINANCE:" if market == "Crypto" else "FX:"
-        table["chart"] = "https://www.tradingview.com/chart/?symbol=" + prefix + table.pair
-        cols = [
-            "pair",
-            "status",
-            "d1_date",
-            "d1_body_%",
-            "d1_wick_%",
-            "d1_inside_days",
-            "h4_impulse_time",
-            "h4_body_%",
-            "h4_wick_%",
-            "h4_inside_candles",
-            "h4_gain_%",
-            "d1_high",
-            "d1_low",
-            "h4_box_high",
-            "h4_box_low",
-            "last_close",
-            "to_h4_top_%",
-            "chart",
+    tab_all, tab_h4, tab_h8 = st.tabs(
+        [
+            f"All Shortlisted Pairs ({len(combined_hits)})",
+            f"D1 -> H4 Details ({len(hits_h4)})",
+            f"D1 -> H8 Details ({len(hits_h8)})",
         ]
-        table = table[cols]
-        st.dataframe(
-            table,
-            hide_index=True,
-            column_config={"chart": st.column_config.LinkColumn(display_text="Open")},
-        )
-        st.download_button(
-            "Download CSV",
-            table.to_csv(index=False).encode("utf-8"),
-            f"d1_h4_shortlist_{market.lower()}.csv",
-            mime="text/csv",
-        )
-    else:
-        st.info("No pairs matched all 5 D1 -> H4 conditions on the latest closed candles.")
+    )
+
+    with tab_all:
+        if combined_hits:
+            df_all = pd.DataFrame(combined_hits).sort_values(["criteria_met", "pair"])
+            df_all["chart"] = "https://www.tradingview.com/chart/?symbol=" + prefix + df_all.pair
+            st.dataframe(
+                df_all,
+                hide_index=True,
+                column_config={"chart": st.column_config.LinkColumn(display_text="Open")},
+            )
+            st.download_button(
+                "Download Combined CSV",
+                df_all.to_csv(index=False).encode("utf-8"),
+                f"d1_h4_h8_combined_{market.lower()}.csv",
+                mime="text/csv",
+            )
+        else:
+            st.info("No pairs matched either the D1 -> H4 or D1 -> H8 criteria.")
+
+    with tab_h4:
+        _render_detail_table(hits_h4, prefix, market, "H4")
+
+    with tab_h8:
+        _render_detail_table(hits_h8, prefix, market, "H8")
 
 
 if __name__ == "__main__":
