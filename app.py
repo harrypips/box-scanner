@@ -1,14 +1,17 @@
-"""Multi-timeframe (D1 -> H4 & D1 -> H8) bullish consolidation scanner (crypto + forex).
+"""Multi-timeframe (D1 -> H4 & D1 -> H8) bullish consolidation scanner + D1 >=20% Breakout Scanner.
 
-Runs BOTH scanners on the exact same pair list in a single scan:
+Runs all scanners on the exact same pair list in a single scan:
   - Scanner 1 (D1 -> H4): Bullish D1 anchor + >=3 D1 inside candles (open & close inside),
     containing a big bullish H4 impulse candle (body > 70% of range, total wick <= 30%,
     body >= 2.5 * avg_body, crypto gain 10%-50%) with >=10 H4 candles inside its range.
   - Scanner 2 (D1 -> H8): Exact same D1 and impulse/box conditions applied to H8
     (body > 70% of range, total wick <= 30%, body >= 2.5 * avg_body, crypto gain 15%-60%)
     with >=10 H8 candles inside its range.
+  - Scanner 3 (D1 >=20% Breakout): Latest closed D1 candle gained >= 20% (close / open - 1 >= 0.20)
+    AND closed strictly above the highest high of the previous N D1 candles (selectable
+    from 20, 30, 40, 50).
 
-Each shortlisted pair is labeled with whether it fulfills:
+Each D1 -> H4/H8 shortlisted pair is labeled with whether it fulfills:
   - "H4 only"
   - "H8 only"
   - "Both (H4 & H8)"
@@ -30,6 +33,10 @@ STABLES = {"USDC", "FDUSD", "TUSD", "DAI", "USDP", "EUR", "USD1", "USDE"}
 H4_LIMITS = (0.10, 0.50)
 H8_LIMITS = (0.15, 0.60)
 
+# Scanner 3 (D1 >=20% gain + breakout above previous N daily candles)
+D1_BREAKOUT_MIN_GAIN = 0.20  # 20%
+D1_BREAKOUT_LOOKBACKS = [20, 30, 40, 50]
+
 FOREX = (
     "EURUSD GBPUSD USDJPY USDCHF USDCAD AUDUSD NZDUSD EURGBP EURJPY EURCHF "
     "EURAUD EURCAD EURNZD GBPJPY GBPCHF GBPAUD GBPCAD GBPNZD AUDJPY AUDNZD "
@@ -43,7 +50,7 @@ MAX_WICK_RATIO = 0.30
 CLOSE_TOLERANCE = 0.04
 
 
-# ---------- pattern ----------
+# ---------- pattern 1 & 2: D1 -> H4 / D1 -> H8 ----------
 def find_d1_ltf_setup(
     df_d1,
     df_ltf,
@@ -188,6 +195,57 @@ def find_d1_ltf_setup(
     return None
 
 
+# ---------- pattern 3: D1 >=20% gain + close above prev 20/30/40/50 candles ----------
+def find_d1_gain_breakout(df_d1, lookbacks, min_gain=D1_BREAKOUT_MIN_GAIN):
+    """
+    Shortlist if the latest closed D1 candle:
+      1. Gained at least `min_gain` (default 20%, i.e., close / open - 1 >= 0.20), AND
+      2. Closed strictly above the highest high of the previous `k` closed D1 candles
+         for at least one selected `k` in `lookbacks` (subset of [20, 30, 40, 50]).
+    """
+    if df_d1 is None or not lookbacks:
+        return None
+    max_k = max(lookbacks)
+    if len(df_d1) < max_k + 1:
+        return None
+
+    o = df_d1["open"].to_numpy()
+    h = df_d1["high"].to_numpy()
+    c = df_d1["close"].to_numpy()
+
+    last_open = float(o[-1])
+    last_close = float(c[-1])
+    if last_open <= 0:
+        return None
+
+    gain = last_close / last_open - 1.0
+    if gain < min_gain:
+        return None
+
+    matched = []
+    highest_ref = None
+    for k in sorted(lookbacks):
+        prior_high = float(h[-(k + 1) : -1].max())
+        if last_close > prior_high:
+            matched.append(k)
+            if highest_ref is None or prior_high > highest_ref:
+                highest_ref = prior_high
+
+    if not matched:
+        return None
+
+    return {
+        "d1_date": df_d1.index[-1].strftime("%Y-%m-%d UTC"),
+        "gain_%": round(gain * 100, 2),
+        "matched_lookbacks": ", ".join(str(k) for k in matched),
+        "max_lookback": max(matched),
+        "levels_cleared": len(matched),
+        "last_close": round(last_close, 6),
+        "prev_high_ref": round(float(highest_ref), 6),
+        "above_ref_%": round((last_close - highest_ref) / highest_ref * 100, 2),
+    }
+
+
 # ---------- data ----------
 def get_json(path, **params):
     for attempt in range(3):
@@ -220,11 +278,11 @@ def crypto_candles(symbol, tf, limit=250):
     return df.astype(float)
 
 
-def forex_candles(pair, tf):
+def forex_candles(pair, tf, d1_period="120d"):
     import yfinance as yf
 
     if tf == "1d":
-        df = yf.Ticker(f"{pair}=X").history(period="120d", interval="1d")
+        df = yf.Ticker(f"{pair}=X").history(period=d1_period, interval="1d")
     elif tf == "4h":
         df = yf.Ticker(f"{pair}=X").history(period="90d", interval="1h")
     else:  # 8h
@@ -247,23 +305,28 @@ def forex_candles(pair, tf):
     return df
 
 
-def scan_d1_h4_h8(symbols, market, settings, progress):
+def scan_all(symbols, market, settings, progress):
     total = max(1, len(symbols))
     done = 0
-    hits_h4, hits_h8, combined_hits, errors = [], [], [], []
+    hits_h4, hits_h8, combined_hits, breakout_hits, errors = [], [], [], [], []
     now = pd.Timestamp.now(tz="UTC")
 
     h4_min_gain, h4_max_gain = H4_LIMITS if market == "Crypto" else (0.0, 10.0)
     h8_min_gain, h8_max_gain = H8_LIMITS if market == "Crypto" else (0.0, 10.0)
 
+    lookbacks = settings.get("d1_breakout_lookbacks", D1_BREAKOUT_LOOKBACKS)
+    min_d1_gain = settings.get("d1_breakout_min_gain", D1_BREAKOUT_MIN_GAIN)
+    needed_d1 = max(120, (max(lookbacks) + 15) if lookbacks else 120)
+    forex_d1_period = f"{max(120, needed_d1 * 2)}d"
+
     def one(sym):
         try:
             if market == "Crypto":
-                df_d1 = crypto_candles(sym, "1d", limit=120)
+                df_d1 = crypto_candles(sym, "1d", limit=min(1000, needed_d1))
                 df_h4 = crypto_candles(sym, "4h", limit=250)
                 df_h8 = crypto_candles(sym, "8h", limit=250)
             else:
-                df_d1 = forex_candles(sym, "1d")
+                df_d1 = forex_candles(sym, "1d", d1_period=forex_d1_period)
                 df_h4 = forex_candles(sym, "4h")
                 df_h8 = forex_candles(sym, "8h")
 
@@ -303,17 +366,23 @@ def scan_d1_h4_h8(symbols, market, settings, progress):
                 min_ltf_gain=h8_min_gain,
                 max_ltf_gain=h8_max_gain,
             )
-            return sym, h4_hit, h8_hit, None
+
+            d1_bo_hit = find_d1_gain_breakout(df_d1, lookbacks, min_gain=min_d1_gain)
+            return sym, h4_hit, h8_hit, d1_bo_hit, None
         except Exception as e:
-            return sym, None, None, str(e)
+            return sym, None, None, None, str(e)
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        for sym, h4_hit, h8_hit, err in pool.map(one, symbols):
+        for sym, h4_hit, h8_hit, d1_bo_hit, err in pool.map(one, symbols):
             done += 1
-            progress.progress(done / total, f"[D1->H4 & H8] {done}/{total} {sym}")
+            progress.progress(done / total, f"[D1->H4/H8 + D1>=20%] {done}/{total} {sym}")
             if err:
                 errors.append(f"{sym}: {err}")
                 continue
+
+            if d1_bo_hit:
+                breakout_hits.append({"pair": sym, **d1_bo_hit})
+
             if not h4_hit and not h8_hit:
                 continue
 
@@ -346,7 +415,7 @@ def scan_d1_h4_h8(symbols, market, settings, progress):
                 }
             )
 
-    return combined_hits, hits_h4, hits_h8, errors
+    return combined_hits, hits_h4, hits_h8, breakout_hits, errors
 
 
 # ---------- UI ----------
@@ -392,8 +461,8 @@ def _render_detail_table(hits, prefix, market, label):
 
 
 def main():
-    st.set_page_config(page_title="D1 -> H4 & H8 Consolidation Scanner", layout="wide")
-    st.title("D1 Bullish Inside-Day + H4 & H8 Impulse Box Scanner")
+    st.set_page_config(page_title="D1 -> H4 & H8 + D1 >=20% Scanner", layout="wide")
+    st.title("D1 Bullish Inside-Day + H4 & H8 Impulse Box + D1 >=20% Breakout Scanner")
 
     with st.sidebar:
         market = st.radio("Market", ["Crypto", "Forex"])
@@ -412,6 +481,21 @@ def main():
         min_h8_inside = st.slider("Min H8 candles inside H8 bullish bar", 5, 40, 10)
         max_h8_inside = st.slider("Max H8 candles inside H8 bullish bar", 20, 120, 80)
 
+        st.markdown("### New Scanner: D1 >=20% Breakout")
+        d1_min_gain_pct = st.number_input(
+            "Min D1 candle gain (%)",
+            min_value=1.0,
+            max_value=200.0,
+            value=20.0,
+            step=1.0,
+        )
+        d1_breakout_lookbacks = st.multiselect(
+            "D1 close above previous N candles",
+            options=D1_BREAKOUT_LOOKBACKS,
+            default=D1_BREAKOUT_LOOKBACKS,
+            help="Shortlists if latest closed D1 candle gained >= min gain and closed above any selected lookback.",
+        )
+
         if market == "Crypto":
             st.caption(
                 f"Crypto impulse gain limits — H4: {H4_LIMITS[0]:.0%}-{H4_LIMITS[1]:.0%} | "
@@ -422,7 +506,7 @@ def main():
         st.caption(
             "Filter: Body > 70% & total wick <= 30% applied to H4 & H8 impulse candles only (not D1)."
         )
-        go = st.button("Run scan (H4 + H8)", type="primary")
+        go = st.button("Run scan (All Scanners)", type="primary")
 
     if go:
         settings = dict(
@@ -436,6 +520,8 @@ def main():
             min_body_ratio=MIN_BODY_RATIO,
             max_wick_ratio=MAX_WICK_RATIO,
             tol=CLOSE_TOLERANCE,
+            d1_breakout_lookbacks=d1_breakout_lookbacks,
+            d1_breakout_min_gain=float(d1_min_gain_pct) / 100.0,
         )
         try:
             symbols = crypto_pairs(quote) if market == "Crypto" else FOREX
@@ -445,23 +531,36 @@ def main():
         if not symbols:
             st.warning("No pairs found.")
             return
-        combined_hits, hits_h4, hits_h8, errors = scan_d1_h4_h8(
+        combined_hits, hits_h4, hits_h8, breakout_hits, errors = scan_all(
             symbols, market, settings, st.progress(0.0)
         )
-        st.session_state.d1_h4_h8_result = (
+        st.session_state.d1_h4_h8_bo_result = (
             market,
             len(symbols),
             combined_hits,
             hits_h4,
             hits_h8,
+            breakout_hits,
+            d1_breakout_lookbacks,
+            float(d1_min_gain_pct),
             errors,
         )
 
-    if "d1_h4_h8_result" not in st.session_state:
-        st.info("Choose your settings, then press **Run scan (H4 + H8)**.")
+    if "d1_h4_h8_bo_result" not in st.session_state:
+        st.info("Choose your settings, then press **Run scan (All Scanners)**.")
         return
 
-    market, total, combined_hits, hits_h4, hits_h8, errors = st.session_state.d1_h4_h8_result
+    (
+        market,
+        total,
+        combined_hits,
+        hits_h4,
+        hits_h8,
+        breakout_hits,
+        d1_lookbacks,
+        d1_min_gain_pct,
+        errors,
+    ) = st.session_state.d1_h4_h8_bo_result
     prefix = "BINANCE:" if market == "Crypto" else "FX:"
 
     both_count = sum(1 for r in combined_hits if r["criteria_met"] == "Both (H4 & H8)")
@@ -469,22 +568,26 @@ def main():
     h8_only_count = sum(1 for r in combined_hits if r["criteria_met"] == "H8 only")
 
     st.subheader(
-        f"{len(combined_hits)} shortlisted pairs ({total} {market.lower()} pairs scanned)"
+        f"{len(combined_hits)} H4/H8 shortlisted pairs | "
+        f"{len(breakout_hits)} D1 >= {d1_min_gain_pct:.0f}% breakout pairs "
+        f"({total} {market.lower()} pairs scanned)"
     )
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3, c4 = st.columns(4)
     c1.metric("Both (H4 & H8)", both_count)
     c2.metric("H4 only", h4_only_count)
     c3.metric("H8 only", h8_only_count)
+    c4.metric(f"D1 >={d1_min_gain_pct:.0f}% Breakout", len(breakout_hits))
 
     if errors:
         with st.expander(f"{len(errors)} pair scans failed to load"):
             st.write(errors[:50])
 
-    tab_all, tab_h4, tab_h8 = st.tabs(
+    tab_all, tab_h4, tab_h8, tab_bo = st.tabs(
         [
-            f"All Shortlisted Pairs ({len(combined_hits)})",
+            f"All H4/H8 Shortlisted ({len(combined_hits)})",
             f"D1 -> H4 Details ({len(hits_h4)})",
             f"D1 -> H8 Details ({len(hits_h8)})",
+            f"D1 >={d1_min_gain_pct:.0f}% Breakout ({len(breakout_hits)})",
         ]
     )
 
@@ -511,6 +614,43 @@ def main():
 
     with tab_h8:
         _render_detail_table(hits_h8, prefix, market, "H8")
+
+    with tab_bo:
+        st.subheader(
+            f"{len(breakout_hits)} pairs with D1 gain >= {d1_min_gain_pct:.0f}% "
+            f"& close above previous {d1_lookbacks} candles"
+        )
+        if breakout_hits:
+            df_bo = pd.DataFrame(breakout_hits).sort_values(
+                ["max_lookback", "gain_%"], ascending=[False, False]
+            )
+            df_bo["chart"] = "https://www.tradingview.com/chart/?symbol=" + prefix + df_bo.pair
+            cols = [
+                "pair",
+                "d1_date",
+                "gain_%",
+                "matched_lookbacks",
+                "max_lookback",
+                "levels_cleared",
+                "last_close",
+                "prev_high_ref",
+                "above_ref_%",
+                "chart",
+            ]
+            df_bo = df_bo[cols]
+            st.dataframe(
+                df_bo,
+                hide_index=True,
+                column_config={"chart": st.column_config.LinkColumn(display_text="Open")},
+            )
+            st.download_button(
+                "Download D1 Breakout CSV",
+                df_bo.to_csv(index=False).encode("utf-8"),
+                f"d1_gain_breakout_{market.lower()}.csv",
+                mime="text/csv",
+            )
+        else:
+            st.info("No pairs matched the D1 gain and previous-candle breakout conditions.")
 
 
 if __name__ == "__main__":
