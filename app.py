@@ -23,15 +23,20 @@ FOREX = (
     "AUDCAD AUDCHF NZDJPY NZDCAD NZDCHF CADJPY CADCHF CHFJPY"
 ).split()
 
+# Fixed pattern parameters
+IMPULSE_BODY_MULT = 2.5
+IMPULSE_BODY_RATIO = 0.65
+CLOSE_TOLERANCE = 0.04
+
 
 # ---------- pattern ----------
 def find_live_setup(
     df,
     min_n=20,
     max_n=80,
-    body_mult=2.5,
-    body_ratio=0.9,
-    tol=0.05,
+    body_mult=IMPULSE_BODY_MULT,
+    body_ratio=IMPULSE_BODY_RATIO,
+    tol=CLOSE_TOLERANCE,
     min_gain=0.0,
     max_gain=10.0,
 ):
@@ -104,16 +109,14 @@ def get_json(path, **params):
     raise RuntimeError("Rate limited by Binance")
 
 
-def crypto_pairs(quote, min_volume):
+def crypto_pairs(quote):
     info = get_json("exchangeInfo")["symbols"]
-    volume = {t["symbol"]: float(t["quoteVolume"]) for t in get_json("ticker/24hr")}
     return [
         s["symbol"]
         for s in info
         if s["status"] == "TRADING"
         and s["quoteAsset"] == quote
         and s["baseAsset"] not in STABLES
-        and volume.get(s["symbol"], 0) >= min_volume
     ]
 
 
@@ -190,12 +193,8 @@ def main():
         market = st.radio("Market", ["Crypto", "Forex"])
         if market == "Crypto":
             quote = st.selectbox("Quote currency", ["USDT", "USDC", "BTC"])
-            min_vol = st.number_input("Min 24h volume (quote)", min_value=0.0, value=0.0, step=100000.0)
-        min_n = st.slider("Min candles in box", 10, 50, 20)
+        min_n = st.slider("Min candles in box", 5, 50, 20)
         max_n = st.slider("Max candles in box", 25, 150, 80)
-        mult = st.slider("Impulse body vs average", 1.5, 6.0, 2.5, 0.1)
-        ratio = st.slider("Impulse body / full range", 0.4, 1.0, 0.9, 0.05)
-        tol = st.slider("Close tolerance (% of box height)", 0, 15, 5) / 100
         if market == "Crypto":
             limits_text = " | ".join(
                 f"{tf}: {lo:.0%}-{hi:.0%}" for tf, (lo, hi) in LIMITS.items()
@@ -210,20 +209,20 @@ def main():
         settings = dict(
             min_n=min_n,
             max_n=max_n,
-            body_mult=mult,
-            body_ratio=ratio,
-            tol=tol,
+            body_mult=IMPULSE_BODY_MULT,
+            body_ratio=IMPULSE_BODY_RATIO,
+            tol=CLOSE_TOLERANCE,
         )
         try:
             if market == "Crypto":
-                symbols, loader = crypto_pairs(quote, min_vol), crypto_candles
+                symbols, loader = crypto_pairs(quote), crypto_candles
             else:
                 symbols, loader = FOREX, forex_candles
         except Exception as e:
             st.error(f"Could not load the pair list: {e}")
             return
         if not symbols:
-            st.warning("No pairs match your volume filter.")
+            st.warning("No pairs found.")
             return
         hits, errors = scan_realtime(symbols, loader, market, settings, st.progress(0.0))
         st.session_state.rt_result = (market, len(symbols), hits, errors)
